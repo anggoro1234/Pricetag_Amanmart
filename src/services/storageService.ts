@@ -11,7 +11,8 @@ import {
   ThermalPrinterSettings,
   ImportProductRecord,
   ImportTransactionResult,
-  PrintQueueItem
+  PrintQueueItem,
+  BarcodeCountItem
 } from '../types';
 import { INITIAL_STORES, INITIAL_TEMPLATES, INITIAL_USERS } from '../data/initialData';
 import { audioService } from './audioService';
@@ -52,6 +53,7 @@ const STORAGE_KEYS = {
   LAST_CATALOG_SYNC_AT: 'aman_label_last_catalog_sync_at_v1',
   BATCH_QUEUE: 'aman_label_batch_queue_v1',
   SCAN_HISTORY: 'aman_label_scan_history_v1',
+  SCAN_COUNTS: 'aman_label_scan_counts_v1',
   ACTIVE_TEMPLATE: 'aman_label_active_template_v1',
   UI_SESSION_STATE: 'aman_label_ui_session_state_v1',
 };
@@ -65,7 +67,7 @@ export interface PersistedScanHistoryItem {
 }
 
 export interface PersistedUiSessionState {
-  activeTab: 'catalog' | 'sync_matrix';
+  activeTab: 'catalog' | 'sync_matrix' | 'scan_count';
   activeModal: 'none' | 'scanner' | 'batch_print';
   scannerTab?: 'camera' | 'usb_wedge' | 'manual';
   updatedAt?: number;
@@ -73,6 +75,7 @@ export interface PersistedUiSessionState {
 
 const IDB_BATCH_QUEUE_KEY = 'batch_queue_v1';
 const IDB_SCAN_HISTORY_KEY = 'scan_history_v1';
+const IDB_SCAN_COUNTS_KEY = 'scan_counts_v1';
 const UI_SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 
 const LEGACY_DEMO_IDS = new Set([
@@ -955,6 +958,79 @@ class StorageService {
     this.evaluateStockAlerts();
     this.broadcastChange();
     return updatedStock;
+  }
+
+  // Batch update branch stock quantities from Barcode Count (single atomic local + cloud batch)
+  batchAdjustStock(
+    updates: { productId: string; quantity: number }[],
+    storeId: string,
+    reason: StockAdjustment['reason'],
+    userName: string
+  ): number {
+    if (!updates || updates.length === 0) return 0;
+    const products = this.getProducts().map((p) => this.cloneProductForSnapshot(p));
+    const byId = new Map<string, Product>();
+    products.forEach((p) => byId.set(p.id, p));
+
+    const nowIso = new Date().toISOString();
+    const touchedProducts: Product[] = [];
+    const adjustments = this.getAdjustments();
+    const newAdjustments: StockAdjustment[] = [];
+
+    for (const upd of updates) {
+      const prod = byId.get(upd.productId);
+      if (!prod) continue;
+      const safeQty = Math.max(0, Math.round(upd.quantity));
+      const prevQty = prod.stocks?.[storeId]?.quantity ?? 0;
+      const minThreshold = prod.stocks?.[storeId]?.minThreshold ?? 20;
+
+      prod.stocks[storeId] = {
+        storeId,
+        quantity: safeQty,
+        minThreshold,
+        lastUpdated: nowIso,
+      };
+      touchedProducts.push(prod);
+
+      newAdjustments.push({
+        id: `adj-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+        storeId,
+        productId: prod.id,
+        productName: prod.name,
+        sku: prod.sku,
+        previousQty: prevQty,
+        newQty: safeQty,
+        delta: safeQty - prevQty,
+        reason,
+        performedBy: userName,
+        timestamp: nowIso,
+      });
+    }
+
+    if (touchedProducts.length === 0) return 0;
+
+    this.persistProducts(products);
+    try {
+      const mergedAdj = [...newAdjustments.reverse(), ...adjustments].slice(0, 300);
+      localStorage.setItem(STORAGE_KEYS.ADJUSTMENTS, JSON.stringify(mergedAdj));
+    } catch {}
+
+    if (this.isOnline()) {
+      serverCatalogService
+        .pushServerCatalog({
+          mode: 'upsert',
+          products: touchedProducts,
+          updatedAt: nowIso,
+        })
+        .catch(() => {});
+      if (supabaseService.isConfigured()) {
+        supabaseService.upsertProductsBatch(touchedProducts).catch(() => {});
+      }
+    }
+
+    this.evaluateStockAlerts();
+    this.broadcastChange();
+    return touchedProducts.length;
   }
 
   // Inter-Store Stock Transfer
@@ -2294,7 +2370,10 @@ class StorageService {
         return fallback;
       }
       return {
-        activeTab: parsed?.activeTab === 'sync_matrix' ? 'sync_matrix' : 'catalog',
+        activeTab:
+          parsed?.activeTab === 'sync_matrix' || parsed?.activeTab === 'scan_count'
+            ? parsed.activeTab
+            : 'catalog',
         activeModal:
           parsed?.activeModal === 'scanner' || parsed?.activeModal === 'batch_print'
             ? parsed.activeModal
@@ -2327,6 +2406,167 @@ class StorageService {
       } catch {}
       this.safeSetLocalStorageWithEviction(STORAGE_KEYS.UI_SESSION_STATE, serialized);
     } catch {}
+  }
+
+  // --- Scan-to-Count (Perhitungan Barcode, Nama Item & Qty terintegrasi Master Import) ---
+  private hydrateScanCountsFromArray(parsed: unknown): BarcodeCountItem[] {
+    if (!Array.isArray(parsed)) return [];
+    const valid: BarcodeCountItem[] = [];
+    for (const entry of parsed) {
+      if (!entry || typeof entry !== 'object') continue;
+      const e = entry as Record<string, any>;
+      const id = typeof e.id === 'string' && e.id ? e.id : '';
+      const productId = typeof e.productId === 'string' ? e.productId : '';
+      const barcode = typeof e.barcode === 'string' ? e.barcode : '';
+      const name = typeof e.name === 'string' ? e.name : '';
+      const qty = Number(e.countedQty);
+      if (!id || (!barcode && !name && !productId) || !Number.isFinite(qty) || qty < 0) continue;
+      valid.push({
+        id,
+        productId,
+        barcode,
+        sku: typeof e.sku === 'string' ? e.sku : '',
+        name: name || `ITEM ${barcode || productId}`,
+        category: typeof e.category === 'string' ? e.category : 'Grocery',
+        unitLabel: typeof e.unitLabel === 'string' ? e.unitLabel : 'PCS',
+        unitPrice: Number.isFinite(Number(e.unitPrice)) ? Math.max(0, Math.round(Number(e.unitPrice))) : 0,
+        systemStock: Number.isFinite(Number(e.systemStock)) ? Math.max(0, Math.round(Number(e.systemStock))) : 0,
+        countedQty: Math.max(0, Math.round(qty)),
+        lastScannedAt: typeof e.lastScannedAt === 'string' ? e.lastScannedAt : new Date().toISOString(),
+      });
+    }
+    return this.reconcileScanCountsWithProducts(valid, this.getProducts(), this.getActiveStoreId());
+  }
+
+  reconcileScanCountsWithProducts(
+    counts: BarcodeCountItem[],
+    products: Product[],
+    storeId: string
+  ): BarcodeCountItem[] {
+    if (!counts || counts.length === 0 || !products || products.length === 0) return counts;
+
+    const byId = new Map<string, Product>();
+    const bySku = new Map<string, Product>();
+    const byBarcode = new Map<string, Product>();
+    const byStrippedBarcode = new Map<string, Product>();
+
+    for (const p of products) {
+      if (!p) continue;
+      if (p.id) byId.set(p.id, p);
+      if (p.sku) bySku.set(p.sku.trim().toLowerCase(), p);
+      if (p.barcode) {
+        const bc = p.barcode.trim().toLowerCase();
+        if (bc) {
+          if (!byBarcode.has(bc)) byBarcode.set(bc, p);
+          if (/^\d{6,}$/.test(bc)) {
+            const stripped = bc.replace(/^0+/, '');
+            if (stripped.length >= 6 && !byStrippedBarcode.has(stripped)) {
+              byStrippedBarcode.set(stripped, p);
+            }
+          }
+        }
+      }
+    }
+
+    let anyChanged = false;
+    const updated = counts.map((item) => {
+      const matched =
+        (item.productId && byId.get(item.productId)) ||
+        (item.sku && bySku.get(item.sku.trim().toLowerCase())) ||
+        (item.barcode && byBarcode.get(item.barcode.trim().toLowerCase())) ||
+        (item.barcode &&
+          /^\d{6,}$/.test(item.barcode.trim()) &&
+          byStrippedBarcode.get(item.barcode.trim().replace(/^0+/, '').toLowerCase())) ||
+        undefined;
+
+      if (!matched) return item;
+      const latestSystemStock = Math.max(0, Math.round(matched.stocks?.[storeId]?.quantity ?? 0));
+      const latestBarcode = matched.barcode || item.barcode;
+      const latestSku = matched.sku || item.sku;
+      const latestName = matched.name || item.name;
+      const latestCategory = matched.category || item.category;
+      const latestUnitLabel = matched.pricing?.unitLabel || item.unitLabel || 'PCS';
+      const latestUnitPrice = Math.max(0, Math.round(matched.pricing?.unitPrice ?? item.unitPrice ?? 0));
+
+      if (
+        item.productId === matched.id &&
+        item.barcode === latestBarcode &&
+        item.sku === latestSku &&
+        item.name === latestName &&
+        item.category === latestCategory &&
+        item.unitLabel === latestUnitLabel &&
+        item.unitPrice === latestUnitPrice &&
+        item.systemStock === latestSystemStock
+      ) {
+        return item;
+      }
+
+      anyChanged = true;
+      return {
+        ...item,
+        productId: matched.id,
+        barcode: latestBarcode,
+        sku: latestSku,
+        name: latestName,
+        category: latestCategory,
+        unitLabel: latestUnitLabel,
+        unitPrice: latestUnitPrice,
+        systemStock: latestSystemStock,
+      };
+    });
+
+    return anyChanged ? updated : counts;
+  }
+
+  getScanCounts(): BarcodeCountItem[] {
+    if (typeof window === 'undefined') return [];
+    const raw = (() => {
+      try {
+        return localStorage.getItem(STORAGE_KEYS.SCAN_COUNTS) || sessionStorage.getItem(STORAGE_KEYS.SCAN_COUNTS);
+      } catch {
+        return null;
+      }
+    })();
+    if (!raw) return [];
+    try {
+      return this.hydrateScanCountsFromArray(JSON.parse(raw));
+    } catch {
+      return [];
+    }
+  }
+
+  async getScanCountsAsync(): Promise<BarcodeCountItem[]> {
+    const idbItems = await idbGetValue<unknown[]>(IDB_SCAN_COUNTS_KEY);
+    if (Array.isArray(idbItems) && idbItems.length > 0) {
+      const hydrated = this.hydrateScanCountsFromArray(idbItems);
+      if (hydrated.length > 0) return hydrated;
+    }
+    return this.getScanCounts();
+  }
+
+  saveScanCounts(items: BarcodeCountItem[]): void {
+    if (typeof window === 'undefined') return;
+    try {
+      if (!items || items.length === 0) {
+        try {
+          localStorage.removeItem(STORAGE_KEYS.SCAN_COUNTS);
+        } catch {}
+        try {
+          sessionStorage.removeItem(STORAGE_KEYS.SCAN_COUNTS);
+        } catch {}
+        idbSaveValue(IDB_SCAN_COUNTS_KEY, []).catch(() => {});
+        return;
+      }
+      idbSaveValue(IDB_SCAN_COUNTS_KEY, items).catch(() => {});
+      const json = JSON.stringify(items);
+      if (!this.safeSetLocalStorageWithEviction(STORAGE_KEYS.SCAN_COUNTS, json)) {
+        try {
+          sessionStorage.setItem(STORAGE_KEYS.SCAN_COUNTS, json);
+        } catch {}
+      }
+    } catch {
+      // ignore storage errors
+    }
   }
 }
 

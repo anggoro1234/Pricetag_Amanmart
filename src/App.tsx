@@ -15,7 +15,8 @@ import {
   ExternalLink,
   Upload,
   Cloud,
-  LayoutTemplate
+  LayoutTemplate,
+  PackageCheck
 } from 'lucide-react';
 import { 
   Product, 
@@ -24,7 +25,8 @@ import {
   User, 
   PrintQueueItem, 
   ThermalPrinterSettings, 
-  StockAdjustment 
+  StockAdjustment,
+  BarcodeCountItem
 } from './types';
 import { storageService } from './services/storageService';
 import { thermalPrinterService } from './services/thermalPrinterService';
@@ -33,6 +35,7 @@ import { LabelPreview } from './components/LabelPreview';
 import { Navbar } from './components/Navbar';
 import { ProductCatalog } from './components/ProductCatalog';
 import { StockSyncMatrix } from './components/StockSyncMatrix';
+import { BarcodeCountTab } from './components/BarcodeCountTab';
 import { BarcodeScannerModal } from './components/BarcodeScannerModal';
 import { BatchPrintModal } from './components/BatchPrintModal';
 import { ThermalPrinterSettingsModal } from './components/ThermalPrinterSettingsModal';
@@ -58,8 +61,8 @@ export default function App() {
     storageService.getActiveTemplateId()
   );
 
-  // Navigation tab: 'catalog' | 'sync_matrix'
-  const [activeTab, setActiveTab] = useState<'catalog' | 'sync_matrix'>(
+  // Navigation tab: 'catalog' | 'sync_matrix' | 'scan_count'
+  const [activeTab, setActiveTab] = useState<'catalog' | 'sync_matrix' | 'scan_count'>(
     () => storageService.getUiSessionState().activeTab
   );
 
@@ -80,6 +83,15 @@ export default function App() {
   const hasBatchQueueMutatedRef = useRef<boolean>(false);
   batchQueueRef.current = batchQueue;
 
+  // Barcode scan counting list (integrated with imported master items & persisted across reloads/switches)
+  const [scanCounts, setScanCounts] = useState<BarcodeCountItem[]>(() =>
+    storageService.getScanCounts()
+  );
+  const scanCountsRef = useRef<BarcodeCountItem[]>(scanCounts);
+  const didScanCountsMountRef = useRef<boolean>(false);
+  const hasScanCountsMutatedRef = useRef<boolean>(false);
+  scanCountsRef.current = scanCounts;
+
   // Modals visibility (restore active scanner/print modal across mobile <-> desktop site reload)
   const [scannerOpen, setScannerOpen] = useState<boolean>(
     () => storageService.getUiSessionState().activeModal === 'scanner'
@@ -87,6 +99,17 @@ export default function App() {
   const [batchPrintOpen, setBatchPrintOpen] = useState<boolean>(
     () => storageService.getUiSessionState().activeModal === 'batch_print'
   );
+  const uiSessionRef = useRef<{
+    activeTab: 'catalog' | 'sync_matrix' | 'scan_count';
+    activeModal: 'none' | 'scanner' | 'batch_print';
+  }>({
+    activeTab,
+    activeModal: batchPrintOpen ? 'batch_print' : scannerOpen ? 'scanner' : 'none',
+  });
+  uiSessionRef.current = {
+    activeTab,
+    activeModal: batchPrintOpen ? 'batch_print' : scannerOpen ? 'scanner' : 'none',
+  };
   const [printerSettingsOpen, setPrinterSettingsOpen] = useState<boolean>(false);
   const [templateEditorOpen, setTemplateEditorOpen] = useState<boolean>(false);
   const [notificationsOpen, setNotificationsOpen] = useState<boolean>(false);
@@ -101,16 +124,21 @@ export default function App() {
   // Subscribe to storage changes & multi-store sync events
   useEffect(() => {
     const unsubscribe = storageService.subscribe(() => {
-      setProducts([...storageService.getProducts()]);
+      const freshProducts = [...storageService.getProducts()];
+      const freshActiveStoreId = storageService.getActiveStoreId();
+      setProducts(freshProducts);
       setStores([...storageService.getStores()]);
       setTemplates([...storageService.getTemplates()]);
       setCurrentUser(storageService.getCurrentUser());
-      setActiveStoreId(storageService.getActiveStoreId());
+      setActiveStoreId(freshActiveStoreId);
       setPrinterSettings(storageService.getPrinterSettings());
       setIsOnline(storageService.isOnline());
       setIsSimulatedOffline(storageService.isSimulatedOffline());
       setOfflineQueue([...storageService.getOfflineQueue()]);
       setAlerts([...storageService.getAlerts()]);
+      setScanCounts((prev) =>
+        storageService.reconcileScanCountsWithProducts(prev, freshProducts, freshActiveStoreId)
+      );
     });
 
     const handleOnlineStatus = () => {
@@ -140,14 +168,25 @@ export default function App() {
       })
       .catch(() => {});
 
+    storageService
+      .getScanCountsAsync()
+      .then((persistedCounts) => {
+        if (!active || hasScanCountsMutatedRef.current) return;
+        if (persistedCounts.length > scanCountsRef.current.length) {
+          scanCountsRef.current = persistedCounts;
+          setScanCounts(persistedCounts);
+        }
+      })
+      .catch(() => {});
+
     const flushOnPageLeave = () => {
       if (batchQueueRef.current.length > 0 || hasBatchQueueMutatedRef.current) {
         storageService.saveBatchQueue(batchQueueRef.current);
       }
-      storageService.saveUiSessionState({
-        activeTab,
-        activeModal: batchPrintOpen ? 'batch_print' : scannerOpen ? 'scanner' : 'none',
-      });
+      if (scanCountsRef.current.length > 0 || hasScanCountsMutatedRef.current) {
+        storageService.saveScanCounts(scanCountsRef.current);
+      }
+      storageService.saveUiSessionState(uiSessionRef.current);
     };
     window.addEventListener('pagehide', flushOnPageLeave);
     window.addEventListener('beforeunload', flushOnPageLeave);
@@ -167,6 +206,15 @@ export default function App() {
     if (batchQueue.length === 0 && !hasBatchQueueMutatedRef.current) return;
     storageService.saveBatchQueue(batchQueue);
   }, [batchQueue]);
+
+  useEffect(() => {
+    if (!didScanCountsMountRef.current) {
+      didScanCountsMountRef.current = true;
+      if (scanCounts.length === 0) return;
+    }
+    if (scanCounts.length === 0 && !hasScanCountsMutatedRef.current) return;
+    storageService.saveScanCounts(scanCounts);
+  }, [scanCounts]);
 
   useEffect(() => {
     storageService.saveActiveTemplateId(activeTemplateId);
@@ -315,6 +363,104 @@ export default function App() {
     audioService.playPrintCompleteChime();
   };
 
+  // Barcode Scan-to-Count handlers (increments Qty by +1 on each scan, synchronized with Excel master catalog)
+  const handleIncrementBarcodeCount = (product: Product, scannedBarcode: string): number => {
+    hasScanCountsMutatedRef.current = true;
+    const nowIso = new Date().toISOString();
+    const prev = scanCountsRef.current;
+    const targetBarcode = (product.barcode || scannedBarcode || '').trim();
+    const targetSkuLower = (product.sku || '').trim().toLowerCase();
+    const targetBcLower = targetBarcode.toLowerCase();
+
+    const existIdx = prev.findIndex(
+      (item) =>
+        item.productId === product.id ||
+        (targetSkuLower && item.sku.trim().toLowerCase() === targetSkuLower) ||
+        (targetBcLower && item.barcode.trim().toLowerCase() === targetBcLower)
+    );
+
+    const systemStock = Math.max(0, Math.round(product.stocks?.[activeStore.id]?.quantity ?? 0));
+    let updatedQty = 1;
+    let nextList: BarcodeCountItem[];
+
+    if (existIdx >= 0) {
+      const existing = prev[existIdx];
+      updatedQty = (existing.countedQty || 0) + 1;
+      const updatedItem: BarcodeCountItem = {
+        ...existing,
+        productId: product.id,
+        barcode: product.barcode || existing.barcode || scannedBarcode,
+        sku: product.sku || existing.sku,
+        name: product.name || existing.name,
+        category: product.category || existing.category,
+        unitLabel: product.pricing?.unitLabel || existing.unitLabel || 'PCS',
+        unitPrice: Math.max(0, Math.round(product.pricing?.unitPrice ?? existing.unitPrice ?? 0)),
+        systemStock,
+        countedQty: updatedQty,
+        lastScannedAt: nowIso,
+      };
+      nextList = [updatedItem, ...prev.filter((_, i) => i !== existIdx)];
+    } else {
+      const newItem: BarcodeCountItem = {
+        id: `cnt-${product.id || Date.now()}`,
+        productId: product.id,
+        barcode: product.barcode || scannedBarcode,
+        sku: product.sku || '',
+        name: product.name,
+        category: product.category || 'Grocery',
+        unitLabel: product.pricing?.unitLabel || 'PCS',
+        unitPrice: Math.max(0, Math.round(product.pricing?.unitPrice ?? 0)),
+        systemStock,
+        countedQty: 1,
+        lastScannedAt: nowIso,
+      };
+      nextList = [newItem, ...prev];
+    }
+
+    scanCountsRef.current = nextList;
+    setScanCounts(nextList);
+    return updatedQty;
+  };
+
+  const handleSetScanCountQty = (id: string, qty: number) => {
+    hasScanCountsMutatedRef.current = true;
+    const safeQty = Math.max(0, Math.round(qty));
+    const nextList = scanCountsRef.current.map((item) =>
+      item.id === id
+        ? { ...item, countedQty: safeQty, lastScannedAt: new Date().toISOString() }
+        : item
+    );
+    scanCountsRef.current = nextList;
+    setScanCounts(nextList);
+  };
+
+  const handleRemoveScanCountItem = (id: string) => {
+    hasScanCountsMutatedRef.current = true;
+    const nextList = scanCountsRef.current.filter((item) => item.id !== id);
+    scanCountsRef.current = nextList;
+    setScanCounts(nextList);
+  };
+
+  const handleClearScanCounts = () => {
+    hasScanCountsMutatedRef.current = true;
+    scanCountsRef.current = [];
+    setScanCounts([]);
+  };
+
+  const handleApplyScanCountsToStock = (items: BarcodeCountItem[]) => {
+    const validUpdates = items
+      .filter((it) => it.productId)
+      .map((it) => ({ productId: it.productId, quantity: it.countedQty }));
+    if (validUpdates.length > 0) {
+      storageService.batchAdjustStock(
+        validUpdates,
+        activeStore.id,
+        'AUDIT_CORRECTION',
+        currentUser.name
+      );
+    }
+  };
+
   // Toggle offline simulation
   const handleToggleOffline = () => {
     storageService.setSimulatedOffline(!isSimulatedOffline);
@@ -456,6 +602,20 @@ export default function App() {
           </button>
 
           <button
+            onClick={() => setActiveTab('scan_count')}
+            className={`flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2.5 sm:py-3 text-xs sm:text-sm font-bold border-b-2 transition whitespace-nowrap shrink-0 ${
+              activeTab === 'scan_count'
+                ? 'border-emerald-700 text-emerald-800 bg-emerald-50/50 rounded-t-lg'
+                : 'border-transparent text-slate-500 hover:text-emerald-800'
+            }`}
+          >
+            <PackageCheck className="w-4 h-4 shrink-0" />
+            <span>
+              Hitung Qty Barcode ({scanCounts.reduce((sum, it) => sum + (it.countedQty || 0), 0)})
+            </span>
+          </button>
+
+          <button
             onClick={() => setActiveTab('sync_matrix')}
             className={`flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2.5 sm:py-3 text-xs sm:text-sm font-bold border-b-2 transition whitespace-nowrap shrink-0 ${
               activeTab === 'sync_matrix'
@@ -501,7 +661,27 @@ export default function App() {
           />
         )}
 
-        {/* Tab 2: Multi-Store Cloud Stock Synchronization */}
+        {/* Tab 2: Barcode Scan-to-Count (Barcode, Nama Item, Qty integrated with Excel Import) */}
+        {activeTab === 'scan_count' && (
+          <BarcodeCountTab
+            products={products}
+            activeStore={activeStore}
+            scanCounts={scanCounts}
+            userRole={currentUser.role}
+            onIncrementBarcodeCount={handleIncrementBarcodeCount}
+            onSetItemQty={handleSetScanCountQty}
+            onRemoveItem={handleRemoveScanCountItem}
+            onClearCounts={handleClearScanCounts}
+            onOpenImport={() => setProductImportOpen(true)}
+            onAddToPrintBatch={(p, qty) => {
+              handleAddToBatch(p, qty);
+              setBatchPrintOpen(true);
+            }}
+            onApplyCountsToStock={handleApplyScanCountsToStock}
+          />
+        )}
+
+        {/* Tab 3: Multi-Store Cloud Stock Synchronization */}
         {activeTab === 'sync_matrix' && (
           <StockSyncMatrix
             products={products}
@@ -701,6 +881,16 @@ export default function App() {
                   return fresh ? { ...item, product: fresh } : item;
                 })
               );
+              // Keep Barcode Scan-to-Count items synchronized with newly imported Excel master data
+              setScanCounts((prev) => {
+                const reconciled = storageService.reconcileScanCountsWithProducts(
+                  prev,
+                  res.products,
+                  targetStoreId || activeStore.id
+                );
+                scanCountsRef.current = reconciled;
+                return reconciled;
+              });
             }
             return res;
           }}

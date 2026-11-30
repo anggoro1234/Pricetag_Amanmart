@@ -191,3 +191,17 @@ export interface ImportTransactionResult {
   error?: string;
   products: Product[];
 }
+
+export interface BarcodeCountItem {
+  id: string;
+  productId: string;
+  barcode: string;
+  sku: string;
+  name: string;
+  category: string;
+  unitLabel: string;
+  unitPrice: number;
+  systemStock: number;
+  countedQty: number;
+  lastScannedAt: string;
+}

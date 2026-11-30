@@ -1,4 +1,4 @@
-import { ImportProductRecord } from '../types';
+import { BarcodeCountItem, ImportProductRecord } from '../types';
 
 export interface ExcelCsvConversionResult {
   csvText: string;
@@ -239,4 +239,91 @@ export const toStandardAmanmartCsv = (records: ImportProductRecord[]): string =>
     ].join(',')
   );
   return '\uFEFF' + [header, ...lines].join('\r\n');
+};
+
+export const formatTodayDdMmYyyy = (date: Date = new Date()): string => {
+  const dd = String(date.getDate()).padStart(2, '0');
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const yyyy = date.getFullYear();
+  return `${dd}/${mm}/${yyyy}`;
+};
+
+const sanitizeExcelFileName = (raw: string): string => {
+  const clean = (raw || 'BARANG_UNTUK_TBAT_KE_SIBS_GARUT')
+    .replace(/[\\/:*?"<>|]+/g, ' ')
+    .trim()
+    .replace(/\s+/g, '_');
+  return (clean || 'PERHITUNGAN_BARCODE').slice(0, 80);
+};
+
+// Build genuine .xlsx Excel workbook matching the 3-column template:
+// Row 1: [DD/MM/YYYY] | [Report Title merged B1:C1]
+// Row 2: NO BARCODE | NAMA BARANG | QTY/PC
+// Row 3+: Exact string barcodes (@ format, preserving leading zeros), item names, integer QTY/PC
+export const buildScanCountExcelWorkbookBuffer = async (
+  items: BarcodeCountItem[],
+  options?: {
+    reportDate?: string;
+    reportTitle?: string;
+  }
+): Promise<{ buffer: ArrayBuffer; fileName: string }> => {
+  const mod: any = await import('xlsx');
+  const XLSX = mod?.utils && mod?.write ? mod : mod?.default;
+  if (!XLSX?.utils || !XLSX?.write) {
+    throw new Error('Library Excel (XLSX) gagal dimuat.');
+  }
+
+  const reportDate = (options?.reportDate || '').trim() || formatTodayDdMmYyyy();
+  const reportTitle =
+    (options?.reportTitle || '').trim() || 'BARANG UNTUK TBAT KE SIBS GARUT';
+
+  const aoa: any[][] = [
+    [reportDate, reportTitle, ''],
+    ['NO BARCODE', 'NAMA BARANG', 'QTY/PC'],
+    ...items.map((item) => [
+      String(item.barcode || item.sku || ''),
+      String(item.name || ''),
+      Math.max(0, Math.round(Number(item.countedQty) || 0)),
+    ]),
+  ];
+
+  const ws = XLSX.utils.aoa_to_sheet(aoa);
+
+  // Force Row 1 A1 & all NO BARCODE cells to explicit Text (@) so Excel never strips leading zeros or uses E+11
+  ws['A1'] = { t: 's', v: reportDate, z: '@' };
+  ws['B1'] = { t: 's', v: reportTitle };
+  ws['C1'] = { t: 's', v: '' };
+
+  for (let i = 0; i < items.length; i++) {
+    const excelRow = i + 3; // Row 1 = title/date, Row 2 = column headers
+    const bcRef = `A${excelRow}`;
+    const nameRef = `B${excelRow}`;
+    const qtyRef = `C${excelRow}`;
+    const rawBc = String(items[i].barcode || items[i].sku || '');
+    const rawName = String(items[i].name || '');
+    const safeQty = Math.max(0, Math.round(Number(items[i].countedQty) || 0));
+
+    ws[bcRef] = { t: 's', v: rawBc, z: '@' };
+    ws[nameRef] = { t: 's', v: rawName };
+    ws[qtyRef] = { t: 'n', v: safeQty, z: '0' };
+  }
+
+  ws['!merges'] = [{ s: { r: 0, c: 1 }, e: { r: 0, c: 2 } }];
+  ws['!cols'] = [{ wch: 22 }, { wch: 52 }, { wch: 14 }];
+  ws['!rows'] = [{ hpt: 24 }, { hpt: 22 }];
+  ws['!views'] = [{ showGridLines: true }];
+
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'TBAT SIBS');
+
+  const written = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+  const arrayBuffer: ArrayBuffer =
+    written instanceof ArrayBuffer
+      ? written
+      : written.buffer.slice(written.byteOffset, written.byteOffset + written.byteLength);
+
+  const dateSlug = reportDate.replace(/\//g, '-');
+  const fileName = `${sanitizeExcelFileName(reportTitle)}_${dateSlug}.xlsx`;
+
+  return { buffer: arrayBuffer, fileName };
 };
