@@ -105,23 +105,58 @@ class ThermalPrinterService {
       `CLS`,
     ];
 
-    // Clean product title (max 28 chars for width fit)
-    const cleanName = product.name.replace(/["']/g, '');
-    lines.push(`TEXT 16, 16, "3", 0, 1, 1, "${cleanName.slice(0, 32)}"`);
+    // Wrap full product title cleanly across lines so long descriptions never get cut off
+    const cleanName = (product.name || '').replace(/["']/g, ' ').replace(/\s+/g, ' ').trim();
+    const wrapProductName = (text: string, maxChars: number): string[] => {
+      if (text.length <= maxChars) return [text];
+      const words = text.split(' ');
+      const wrapped: string[] = [];
+      let current = '';
+      for (const word of words) {
+        if (!current) {
+          current = word;
+        } else if (current.length + 1 + word.length <= maxChars) {
+          current = `${current} ${word}`;
+        } else {
+          wrapped.push(current);
+          current = word;
+        }
+      }
+      if (current) wrapped.push(current);
+      return wrapped;
+    };
+
+    const useCompactTsplFont = cleanName.length > 28;
+    const maxCharsPerLine = useCompactTsplFont ? 38 : 28;
+    const wrappedTitleLines = wrapProductName(cleanName, maxCharsPerLine);
+    const tsplFont = useCompactTsplFont ? '2' : '3';
+    const lineStepDots = useCompactTsplFont ? 22 : 26;
+    wrappedTitleLines.forEach((lineText, idx) => {
+      lines.push(`TEXT 16, ${12 + idx * lineStepDots}, "${tsplFont}", 0, 1, 1, "${lineText}"`);
+    });
+
+    const titleBottomY = 12 + wrappedTitleLines.length * lineStepDots;
+    const priceY = Math.max(44, titleBottomY + 4);
 
     // Red/bold unit price
     const unitPriceFormatted = `${product.currency} ${product.pricing.unitPrice.toLocaleString('id-ID')} / ${product.pricing.unitLabel} / ${product.pricing.unitQuantity}`;
-    lines.push(`TEXT ${widthDots - 220}, 44, "3", 0, 1, 1, "${unitPriceFormatted}"`);
+    lines.push(`TEXT ${widthDots - 220}, ${priceY}, "3", 0, 1, 1, "${unitPriceFormatted}"`);
 
     // Bulk price if present and template enabled
     if (template.showBulkPrice && product.pricing.bulkPrice && product.pricing.bulkLabel) {
       const bulkPriceFormatted = `${product.currency} ${product.pricing.bulkPrice.toLocaleString('id-ID')} / ${product.pricing.bulkLabel} / ${product.pricing.bulkQuantity}`;
-      lines.push(`TEXT ${widthDots - 220}, 72, "2", 0, 1, 1, "${bulkPriceFormatted}"`);
+      lines.push(`TEXT ${widthDots - 220}, ${priceY + 28}, "2", 0, 1, 1, "${bulkPriceFormatted}"`);
     }
+
+    const barcodeY = Math.max(
+      96,
+      template.showBulkPrice && product.pricing.bulkPrice ? priceY + 52 : priceY + 28
+    );
+    const skuY = barcodeY + 8;
 
     // Barcode (EAN13, UPCA, EAN8, or Code 128)
     const bcType = resolveTsplBarcodeType(product.barcode);
-    lines.push(`BARCODE 16, 96, "${bcType}", 55, 1, 0, 2, 2, "${product.barcode}"`);
+    lines.push(`BARCODE 16, ${barcodeY}, "${bcType}", 52, 1, 0, 2, 2, "${product.barcode}"`);
 
     // SKU and Live Print Date (Today)
     const now = new Date();
@@ -130,10 +165,10 @@ class ThermalPrinterService {
     ).padStart(2, '0')}/${now.getFullYear()}`;
 
     if (template.showSku) {
-      lines.push(`TEXT ${widthDots - 130}, 105, "2", 0, 1, 1, "${product.sku}"`);
+      lines.push(`TEXT ${widthDots - 130}, ${skuY}, "2", 0, 1, 1, "${product.sku}"`);
     }
     if (template.showDate) {
-      lines.push(`TEXT ${widthDots - 130}, 125, "1", 0, 1, 1, "${livePrintDate}"`);
+      lines.push(`TEXT ${widthDots - 130}, ${skuY + 20}, "1", 0, 1, 1, "${livePrintDate}"`);
     }
 
     lines.push(`PRINT ${copies}, 1`);
@@ -294,7 +329,7 @@ class ThermalPrinterService {
             .label-item {
               width: 100% !important;
               min-height: ${tagHeightMm}mm !important;
-              height: ${tagHeightMm}mm !important;
+              height: auto !important;
               padding: 2.2mm 3.2mm !important;
               border: 1px solid #94a3b8 !important;
               box-sizing: border-box !important;
